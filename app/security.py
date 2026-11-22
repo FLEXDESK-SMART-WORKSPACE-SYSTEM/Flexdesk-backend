@@ -15,7 +15,7 @@ def hash_password(password: str) -> str:
 def verify_password(password: str, password_hash: str) -> bool:
     try:
         scheme, iterations, salt, expected = password_hash.split("$")
-        if scheme != "pbkdf2_sha256" or int(iterations) < 1:
+        if scheme != "pbkdf2_sha256" or not 1 <= int(iterations) <= 1_000_000:
             return False
         actual = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), int(iterations))
         return hmac.compare_digest(actual.hex(), expected)

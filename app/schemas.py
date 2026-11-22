@@ -43,6 +43,30 @@ class PasswordResetRequest(BaseModel):
     _validate_password = field_validator("password")(validate_password_strength)
 
 
+class AdminEmployeeCreate(BaseModel):
+    employee_id: str = Field(pattern=r"^[0-9]{5}$")
+    name: str = Field(min_length=1, max_length=120)
+    email: str | None = Field(default=None, max_length=255)
+    department: str | None = Field(default=None, max_length=120)
+
+
+class AdminEmployeeUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    email: str | None = Field(default=None, max_length=255)
+    department: str | None = Field(default=None, max_length=120)
+    role: str | None = Field(default=None, pattern=r"^(employee|admin)$")
+
+
+class AdminPasswordReset(BaseModel):
+    password: str = Field(min_length=8, max_length=256)
+
+    _validate_password = field_validator("password")(validate_password_strength)
+
+
+class AdminWorkspaceUpdate(BaseModel):
+    status: str = Field(pattern=r"^(available|maintenance|unavailable)$")
+
+
 class LoginResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
@@ -83,6 +107,13 @@ class BookingCreate(BaseModel):
     end_time: time
 
 
+class BookingBatchCreate(BaseModel):
+    workspace_ids: list[int] = Field(min_length=1, max_length=50)
+    booking_date: date
+    start_time: time
+    end_time: time
+
+
 class BookingOut(ORMModel):
     id: int
     user_id: int
@@ -115,6 +146,8 @@ class WorkspaceSearch(BaseModel):
     start_time: time = time(9, 0)
     end_time: time = time(17, 0)
     location_id: int | None = None
+    floor_id: int | None = None
+    bay_id: int | None = None
     workspace_type: str | None = None
     capacity: int = Field(default=1, ge=1)
     required_facilities: list[str] = Field(default_factory=list)
@@ -126,3 +159,8 @@ class RecommendationRequest(WorkspaceSearch):
 
 class AssistantRequest(BaseModel):
     query: str = Field(min_length=3)
+
+
+class OptimizationRequest(WorkspaceSearch):
+    group_size: int = Field(default=1, ge=1, le=500)
+    limit: int = Field(default=10, ge=1, le=50)

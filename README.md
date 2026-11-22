@@ -17,6 +17,32 @@ py -3.11 -m venv .venv311
 .\.venv311\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
+## Automated backend tests
+
+Run the API integration, authorization, concurrency, and migration tests from this directory:
+
+```powershell
+.\.venv311\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+By default, API tests use a temporary SQLite database; the database-repository test also verifies that its PostgreSQL-only enum migration refuses SQLite. For PostgreSQL row-lock concurrency coverage, set `FLEXDESK_TEST_DATABASE_URL` to an **empty, disposable PostgreSQL database** before running the suite. The tests verify that it is empty, create the schema, and remove that schema afterward. Never point this variable at a development or production database.
+
+## Security controls and database migration
+
+Apply backend migrations from this directory after configuring `DATABASE_URL`:
+
+```powershell
+.\.venv311\Scripts\python.exe -m alembic upgrade head
+```
+
+Authentication uses 15-minute bearer tokens and a rotating, HTTP-only refresh cookie. Sessions expire after 7 days of inactivity and have a 30-day maximum lifetime; logout and administrator password resets revoke sessions. Login and password-management attempts are rate-limited per client IP and account. Password setup and resets require administrator verification. Set a stable, private `AUTH_TOKEN_SECRET` of at least 32 characters, set `SSO_COOKIE_SECURE=true` behind HTTPS, and configure exact browser origins in comma-separated `CORS_ALLOWED_ORIGINS` when the frontend is hosted outside the local development origins. In local development, use one hostname consistently (`localhost` or `127.0.0.1`) for the frontend, `VITE_API_URL`, and `MICROSOFT_REDIRECT_URI` so the refresh cookie is sent correctly. Admin employee, booking, and workspace changes are recorded in the protected audit log.
+
+## Data retention and privacy
+
+The backend purges expired refresh-session records 30 days after expiration or revocation, rate-limit buckets after 1 day, login history after 1 year, and administrator audit events after 2 years. Cleanup runs at startup and every 24 hours; an administrator can review eligible counts and run cleanup immediately from **Administration → Privacy & Retention**. Booking history is not automatically purged.
+
+Employees can download a JSON export of their profile, preferences, server-side bookings and login history from **My Bookings → Privacy controls**; the browser adds its locally saved booking copy to the export. They can also request account deletion there. Deletion removes preferences and authentication sessions, clears the account's identifying fields and password, detaches login/audit actor history, and anonymizes employee- and booking-target audit details. Booking rows remain linked to the anonymized account to preserve operational history. Administrator accounts must be managed by an administrator and cannot use self-service deletion. Local browser copies on other devices cannot be remotely removed, so users should clear those devices separately. Sensitive API responses are marked `Cache-Control: no-store`.
+
 ## Environment
 
 The backend `.env` contains the PostgreSQL connection. The password is requested as hidden input by `start-flexdesk.ps1` and is not stored in the file.
