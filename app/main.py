@@ -21,7 +21,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from .db import Base, SessionLocal, engine, ensure_schema, get_db
 from .location_catalog import LOCATION_NAMES, OFFICES
 from .models import AdminAuditLog, AuthSession, Bay, Booking, Floor, Location, LoginHistory, Preference, RateLimitBucket, User, UserRole, Workspace, WorkspaceStatus
-from .schemas import AdminEmployeeCreate, AdminEmployeeUpdate, AdminPasswordReset, AdminWorkspaceUpdate, AssistantRequest, BookingBatchCreate, BookingCreate, BookingOut, FloorOut, LocationOut, LoginRequest, LoginResponse, OptimizationRequest, PasswordCreateRequest, PasswordResetRequest, PreferenceIn, PreferenceOut, RecommendationRequest, UserOut, WorkspaceOut, WorkspaceSearch
+from .schemas import AdminEmployeeCreate, AdminEmployeeUpdate, AdminPasswordReset, AdminWorkspaceUpdate, AssistantRequest, BookingBatchCreate, BookingCreate, BookingOut, EmployeeRegistrationRequest, FloorOut, LocationOut, LoginRequest, LoginResponse, OptimizationRequest, PasswordCreateRequest, PasswordResetRequest, PreferenceIn, PreferenceOut, RecommendationRequest, UserOut, WorkspaceOut, WorkspaceSearch
 from .security import hash_password, verify_password
 from .services import FACILITY_ATTRIBUTES, available_workspaces, parse_assistant_query, score_workspace, workspace_recommendation
 
@@ -142,8 +142,9 @@ ACCESS_TOKEN_SECONDS = 15 * 60
 REFRESH_TOKEN_DAYS = 7
 MAX_SESSION_DAYS = 30
 RATE_LIMIT_WINDOW = timedelta(minutes=15)
-RATE_LIMITS = {"login": 10, "password_create": 5, "password_reset": 5}
-IP_RATE_LIMITS = {"login": 60, "password_create": 20, "password_reset": 20}
+RATE_LIMITS = {"login": 10, "register": 5, "password_create": 5, "password_reset": 5}
+IP_RATE_LIMITS = {"login": 60, "register": 20, "password_create": 20, "password_reset": 20}
+FOCUS_ROOM_MAX_BOOKING = timedelta(hours=4)
 REFRESH_COOKIE = "flexdesk_refresh"
 
 
@@ -386,6 +387,30 @@ def login(
     db.add(LoginHistory(user_id=user.id if user else None, event="failed_login"))
     db.commit()
     raise HTTPException(status_code=401, detail="Invalid employee ID or password.")
+
+
+@app.post("/api/v1/auth/register", response_model=UserOut, status_code=201)
+def register_employee(
+    payload: EmployeeRegistrationRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    employee_id = payload.employee_id.strip()
+    enforce_rate_limit(request, db, "register", employee_id)
+    employee = User(
+        username=employee_id,
+        name=payload.name,
+        password_hash=hash_password(payload.password),
+        role=UserRole.EMPLOYEE,
+    )
+    db.add(employee)
+    try:
+        db.commit()
+        db.refresh(employee)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Employee ID is already registered.")
+    return employee
 
 
 @app.get("/api/v1/admin/employees")
@@ -1320,6 +1345,11 @@ def create_booking_batch(payload: BookingBatchCreate, user: User = Depends(curre
     ).all()
     if len(locked_workspaces) != len(set(payload.workspace_ids)):
         raise HTTPException(404, "One or more workspaces do not exist")
+    validate_focus_room_duration(
+        locked_workspaces,
+        payload.start_time,
+        payload.end_time,
+    )
 
     criteria = WorkspaceSearch(
         booking_date=payload.booking_date,
@@ -1360,6 +1390,11 @@ def create_booking(payload: BookingCreate, user: User = Depends(current_user), d
     locked_workspace = db.scalar(select(Workspace).where(Workspace.id == payload.workspace_id).with_for_update())
     if not locked_workspace:
         raise HTTPException(404, "Workspace not found")
+    validate_focus_room_duration(
+        [locked_workspace],
+        payload.start_time,
+        payload.end_time,
+    )
     if payload.workspace_id not in {workspace.id for workspace in available_workspaces(db, criteria)}:
         raise HTTPException(409, "Workspace is unavailable for the requested time")
     booking = Booking(user_id=user.id, **payload.model_dump())
@@ -1371,6 +1406,23 @@ def create_booking(payload: BookingCreate, user: User = Depends(current_user), d
         raise HTTPException(409, "Workspace is unavailable for the requested time")
     db.refresh(booking)
     return booking
+
+
+def validate_focus_room_duration(
+    workspaces: list[Workspace],
+    start_time: time,
+    end_time: time,
+) -> None:
+    has_focus_room = any(
+        getattr(workspace.workspace_type, "value", workspace.workspace_type) == "focus room"
+        for workspace in workspaces
+    )
+    duration = datetime.combine(date.min, end_time) - datetime.combine(date.min, start_time)
+    if has_focus_room and duration > FOCUS_ROOM_MAX_BOOKING:
+        raise HTTPException(
+            400,
+            "Focus room bookings cannot exceed 4 hours.",
+        )
 
 
 @app.get("/api/v1/bookings", response_model=list[BookingOut])

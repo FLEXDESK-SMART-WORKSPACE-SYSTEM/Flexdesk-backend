@@ -29,6 +29,22 @@ class LoginRequest(BaseModel):
     password: str = Field(max_length=256)
 
 
+class EmployeeRegistrationRequest(BaseModel):
+    employee_id: str = Field(pattern=r"^[0-9]{5}$")
+    name: str = Field(min_length=1, max_length=120)
+    password: str = Field(min_length=8, max_length=256)
+
+    _validate_password = field_validator("password")(validate_password_strength)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, name: str) -> str:
+        normalized = name.strip()
+        if not normalized:
+            raise ValueError("Employee name cannot be blank.")
+        return normalized
+
+
 class PasswordCreateRequest(BaseModel):
     employee_id: str = Field(pattern=r"^[0-9]{5}$")
     password: str = Field(min_length=8, max_length=256)

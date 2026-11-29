@@ -105,6 +105,12 @@ Sign in with your employee ID and password at `POST /api/v1/auth/login`. Employe
 
 The frontend keeps the returned bearer token for the browser session and sends it with API requests. Use the Logout button to end the frontend session. If `AUTH_TOKEN_SECRET` is not set, a random signing secret is generated for the backend process and tokens are invalidated when it restarts; set a persistent secret for sessions that should survive restarts.
 
+Employees can create an account from **Create an employee account** on the login page or `POST /api/v1/auth/register`. Registration accepts a 5-digit employee ID, name, and password; employee IDs must be unique, new accounts always receive the employee role, and passwords are validated and hashed by the backend before storage. Registration is rate-limited. Open registration does not verify ownership of an employee ID, so deployments that require verified employee identities should restrict registration or use an invitation/SSO flow.
+
+Hyderabad–Argus Block has open desks, one focus room, and one meeting room on each of its three floors. The catalog bay names must match the seeded database names so the location hierarchy and availability APIs include those rooms.
+
+Focus-room bookings are limited to a maximum of 4 hours. The booking form prevents longer and all-day focus-room requests, and both single and batch booking API routes enforce the same limit.
+
 ## Main API areas
 
 - Locations, floors, bays, and workspaces

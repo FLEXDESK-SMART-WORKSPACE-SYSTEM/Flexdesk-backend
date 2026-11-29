@@ -49,7 +49,11 @@ OFFICES = [
            }),
     office("Hyderabad- Argus Block", "Hyderabad", (
         "6th Floor- A Wing", "6th Floor- B Wing", "6th Floor- C Wing",
-    )),
+    ), floor_bays={
+        "6th Floor- A Wing": ("Open Area", "Focus Room", "Meeting Room"),
+        "6th Floor- B Wing": ("Open Area", "Focus Room", "Meeting Room"),
+        "6th Floor- C Wing": ("Open Area", "Focus Room", "Meeting Room"),
+    }),
     office("Indore - Brilliant Centre", "Indore", ("4th Floor",),
            ("Open Area", "4th Floor Meeting Area", "Meeting Area")),
     office("Jaipur - Fort Anandam", "Jaipur", ("5th Floor",)),

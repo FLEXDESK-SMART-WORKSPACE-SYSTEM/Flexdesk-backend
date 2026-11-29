@@ -70,6 +70,7 @@ class ApiIntegrationTests(unittest.TestCase):
             location = Location(name="Integration Office", city="Test City")
             floor = Floor(name="Test Floor", floor_number=1, location=location)
             bay = Bay(name="Open Area", bay_type="open", floor=floor)
+            focus_bay = Bay(name="Focus Rooms", bay_type="quiet", floor=floor)
             workspace_a = Workspace(
                 name="TEST-DESK-A",
                 workspace_type="desk",
@@ -83,6 +84,13 @@ class ApiIntegrationTests(unittest.TestCase):
                 capacity=1,
                 status="available",
                 bay=bay,
+            )
+            focus_workspace = Workspace(
+                name="TEST-FOCUS-ROOM",
+                workspace_type="focus room",
+                capacity=2,
+                status="available",
+                bay=focus_bay,
             )
             admin = User(
                 username="admin",
@@ -102,9 +110,10 @@ class ApiIntegrationTests(unittest.TestCase):
                 password_hash=hash_password("TestPass123!"),
                 role=UserRole.EMPLOYEE,
             )
-            db.add_all([workspace_a, workspace_b, admin, employee, other_employee])
+            db.add_all([workspace_a, workspace_b, focus_workspace, admin, employee, other_employee])
             db.commit()
             cls.workspace_ids = (workspace_a.id, workspace_b.id)
+            cls.focus_workspace_id = focus_workspace.id
 
     @classmethod
     def tearDownClass(cls):
@@ -185,6 +194,62 @@ class ApiIntegrationTests(unittest.TestCase):
         available_after_cancel = self.client.get("/api/v1/workspaces/available", params=query)
         self.assertIn(self.workspace_ids[0], [item["id"] for item in available_after_cancel.json()])
 
+    def test_focus_room_booking_is_limited_to_four_hours(self):
+        headers = self.auth()
+        booking_date = str(date.today() + timedelta(days=60))
+        within_limit = self.client.post(
+            "/api/v1/bookings",
+            headers=headers,
+            json={
+                "workspace_id": self.focus_workspace_id,
+                "booking_date": booking_date,
+                "start_time": "09:00:00",
+                "end_time": "13:00:00",
+            },
+        )
+        self.assertEqual(within_limit.status_code, 201, within_limit.text)
+
+        over_limit = self.client.post(
+            "/api/v1/bookings",
+            headers=headers,
+            json={
+                "workspace_id": self.focus_workspace_id,
+                "booking_date": booking_date,
+                "start_time": "14:00:00",
+                "end_time": "18:15:00",
+            },
+        )
+        self.assertEqual(over_limit.status_code, 400, over_limit.text)
+        self.assertIn("cannot exceed 4 hours", over_limit.json()["detail"])
+
+    def test_focus_room_batch_booking_is_limited_to_four_hours(self):
+        headers = self.auth()
+        booking_date = str(date.today() + timedelta(days=60))
+        within_limit = self.client.post(
+            "/api/v1/bookings/batch",
+            headers=headers,
+            json={
+                "workspace_ids": [self.focus_workspace_id],
+                "booking_date": booking_date,
+                "start_time": "09:00:00",
+                "end_time": "13:00:00",
+            },
+        )
+        self.assertEqual(within_limit.status_code, 200, within_limit.text)
+
+        over_limit = self.client.post(
+            "/api/v1/bookings/batch",
+            headers=headers,
+            json={
+                "workspace_ids": [self.focus_workspace_id],
+                "booking_date": booking_date,
+                "start_time": "14:00:00",
+                "end_time": "18:15:00",
+            },
+        )
+        self.assertEqual(over_limit.status_code, 400, over_limit.text)
+        self.assertIn("cannot exceed 4 hours", over_limit.json()["detail"])
+
     def test_booking_routes_require_authentication(self):
         health = self.client.get("/health")
         self.assertEqual(health.headers["X-Content-Type-Options"], "nosniff")
@@ -250,6 +315,53 @@ class ApiIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(limited.status_code, 429, limited.text)
         self.assertIn("Retry-After", limited.headers)
+
+    def test_employee_registration_stores_hashed_password_and_employee_role(self):
+        response = self.client.post(
+            "/api/v1/auth/register",
+            json={
+                "employee_id": "67890",
+                "name": "  New Employee  ",
+                "password": "NewEmployee123!",
+            },
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(response.json()["username"], "67890")
+        self.assertEqual(response.json()["name"], "New Employee")
+        self.assertEqual(response.json()["role"], "employee")
+        self.assertNotIn("password_hash", response.json())
+
+        with self.SessionLocal() as db:
+            from app.models import User
+
+            employee = db.query(User).filter_by(username="67890").one()
+            self.assertNotEqual(employee.password_hash, "NewEmployee123!")
+            self.assertTrue(self.main.verify_password("NewEmployee123!", employee.password_hash))
+
+        login = self.client.post(
+            "/api/v1/auth/login",
+            json={"employee_id": "67890", "password": "NewEmployee123!"},
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+        self.assertEqual(login.json()["user"]["role"], "employee")
+
+    def test_employee_registration_rejects_duplicate_ids_and_weak_passwords(self):
+        payload = {
+            "employee_id": "67891",
+            "name": "New Employee",
+            "password": "NewEmployee123!",
+        }
+        first = self.client.post("/api/v1/auth/register", json=payload)
+        self.assertEqual(first.status_code, 201, first.text)
+
+        duplicate = self.client.post("/api/v1/auth/register", json=payload)
+        self.assertEqual(duplicate.status_code, 409, duplicate.text)
+
+        weak_password = self.client.post(
+            "/api/v1/auth/register",
+            json={**payload, "employee_id": "67892", "password": "weak"},
+        )
+        self.assertEqual(weak_password.status_code, 422, weak_password.text)
 
     def test_password_reset_requires_admin_and_does_not_change_password(self):
         response = self.client.post(
