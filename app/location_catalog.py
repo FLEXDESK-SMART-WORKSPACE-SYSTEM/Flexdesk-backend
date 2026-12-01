@@ -79,4 +79,9 @@ OFFICES = [
     office("Pune - Ramanujan", "Pune", ("1st Floor", "2nd Floor", "3rd Floor", "Ground Floor")),
 ]
 
+for office_data in OFFICES:
+    first_floor_bays = office_data["floors"][0]["bays"]
+    if "Training Room" not in first_floor_bays:
+        first_floor_bays.append("Training Room")
+
 LOCATION_NAMES = tuple(item["location"] for item in OFFICES)

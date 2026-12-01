@@ -103,6 +103,14 @@ def score_workspace(workspace: Workspace, criteria: WorkspaceSearch, preference:
     return score
 
 
+def assistant_query_has_time(query: str) -> bool:
+    normalized = " " + re.sub(r"[^a-z0-9:]+", " ", query.lower()).strip() + " "
+    return bool(
+        re.search(r"\b(?:[01]?\d|2[0-3]):[0-5]\d\b", query)
+        or re.search(r"\b(?:1[0-2]|0?[1-9])\s*(?:am|pm)\b", normalized)
+    )
+
+
 def parse_assistant_query(db: Session, query: str) -> WorkspaceSearch:
     """Parse common workspace booking language into structured search criteria."""
     normalized = " " + re.sub(r"[^a-z0-9]+", " ", query.lower()).strip() + " "

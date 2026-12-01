@@ -71,6 +71,8 @@ class ApiIntegrationTests(unittest.TestCase):
             floor = Floor(name="Test Floor", floor_number=1, location=location)
             bay = Bay(name="Open Area", bay_type="open", floor=floor)
             focus_bay = Bay(name="Focus Rooms", bay_type="quiet", floor=floor)
+            meeting_bay = Bay(name="Meeting Rooms", bay_type="meeting", floor=floor)
+            training_bay = Bay(name="Training Room", bay_type="meeting", floor=floor)
             workspace_a = Workspace(
                 name="TEST-DESK-A",
                 workspace_type="desk",
@@ -92,6 +94,23 @@ class ApiIntegrationTests(unittest.TestCase):
                 status="available",
                 bay=focus_bay,
             )
+            meeting_workspace = Workspace(
+                name="TEST-MEETING-ROOM",
+                workspace_type="meeting room",
+                capacity=20,
+                status="available",
+                bay=meeting_bay,
+            )
+            training_workspaces = [
+                Workspace(
+                    name=f"TEST-TRAINING-ROOM-{number}",
+                    workspace_type="training room",
+                    capacity=20,
+                    status="available",
+                    bay=training_bay,
+                )
+                for number in (1, 2)
+            ]
             admin = User(
                 username="admin",
                 name="Test Administrator",
@@ -110,10 +129,15 @@ class ApiIntegrationTests(unittest.TestCase):
                 password_hash=hash_password("TestPass123!"),
                 role=UserRole.EMPLOYEE,
             )
-            db.add_all([workspace_a, workspace_b, focus_workspace, admin, employee, other_employee])
+            db.add_all([workspace_a, workspace_b, focus_workspace, meeting_workspace, *training_workspaces, admin, employee, other_employee])
             db.commit()
             cls.workspace_ids = (workspace_a.id, workspace_b.id)
             cls.focus_workspace_id = focus_workspace.id
+            cls.focus_bay_id = focus_bay.id
+            cls.meeting_workspace_id = meeting_workspace.id
+            cls.meeting_bay_id = meeting_bay.id
+            cls.training_workspace_ids = tuple(workspace.id for workspace in training_workspaces)
+            cls.training_bay_id = training_bay.id
 
     @classmethod
     def tearDownClass(cls):
@@ -133,16 +157,18 @@ class ApiIntegrationTests(unittest.TestCase):
         cls.temp_dir.cleanup()
 
     def setUp(self):
-        from app.models import Booking, RateLimitBucket, User, UserRole, Workspace, WorkspaceStatus
+        from app.models import Booking, RateLimitBucket, User, UserFeedback, UserRole, Workspace, WorkspaceStatus
         from sqlalchemy import delete, select, update
 
         with self.SessionLocal() as db:
             db.execute(delete(Booking))
+            db.execute(delete(UserFeedback))
             db.execute(delete(RateLimitBucket))
             db.execute(update(Workspace).values(status=WorkspaceStatus.AVAILABLE))
             db.commit()
             self.admin_id = db.scalar(select(User.id).where(User.username == "admin"))
             self.employee_id = db.scalar(select(User.id).where(User.username == "12345"))
+            self.other_employee_id = db.scalar(select(User.id).where(User.username == "12346"))
             if self.employee_id is None:
                 db.add(User(
                     username="12345",
@@ -174,10 +200,15 @@ class ApiIntegrationTests(unittest.TestCase):
 
     def test_booking_round_trip_updates_live_availability_and_cancellation(self):
         headers = self.auth()
-        payload = self.booking_payload()
+        payload = {**self.booking_payload(), "lunch": True, "snacks": False}
         created = self.client.post("/api/v1/bookings/batch", headers=headers, json=payload)
         self.assertEqual(created.status_code, 200, created.text)
         booking_id = created.json()[0]["id"]
+        self.assertTrue(created.json()[0]["lunch"])
+        self.assertFalse(created.json()[0]["snacks"])
+        listed = self.client.get("/api/v1/bookings", headers=headers)
+        self.assertEqual(listed.json()[0]["lunch"], True)
+        self.assertEqual(listed.json()[0]["snacks"], False)
 
         query = {
             "booking_date": payload["booking_date"],
@@ -193,6 +224,25 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(cancelled.json()["status"], "cancelled")
         available_after_cancel = self.client.get("/api/v1/workspaces/available", params=query)
         self.assertIn(self.workspace_ids[0], [item["id"] for item in available_after_cancel.json()])
+
+    def test_single_booking_persists_addons(self):
+        headers = self.auth()
+        payload = self.booking_payload()
+        created = self.client.post(
+            "/api/v1/bookings",
+            headers=headers,
+            json={
+                "workspace_id": payload["workspace_ids"][0],
+                "booking_date": payload["booking_date"],
+                "start_time": payload["start_time"],
+                "end_time": payload["end_time"],
+                "lunch": False,
+                "snacks": True,
+            },
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertFalse(created.json()["lunch"])
+        self.assertTrue(created.json()["snacks"])
 
     def test_focus_room_booking_is_limited_to_four_hours(self):
         headers = self.auth()
@@ -250,6 +300,118 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(over_limit.status_code, 400, over_limit.text)
         self.assertIn("cannot exceed 4 hours", over_limit.json()["detail"])
 
+    def test_room_capacity_search_limits_focus_to_two_and_meeting_to_twenty(self):
+        booking_date = str(date.today() + timedelta(days=60))
+        focus_params = {
+            "booking_date": booking_date,
+            "workspace_type": "focus room",
+            "capacity": 2,
+            "bay_id": self.focus_bay_id,
+        }
+        focus_available = self.client.get("/api/v1/workspaces/available", params=focus_params)
+        self.assertEqual(focus_available.status_code, 200, focus_available.text)
+        self.assertIn(self.focus_workspace_id, [item["id"] for item in focus_available.json()])
+
+        focus_over_capacity = self.client.get(
+            "/api/v1/workspaces/available",
+            params={**focus_params, "capacity": 3},
+        )
+        self.assertEqual(focus_over_capacity.status_code, 422, focus_over_capacity.text)
+
+        meeting_params = {
+            "booking_date": booking_date,
+            "workspace_type": "meeting room",
+            "capacity": 20,
+            "bay_id": self.meeting_bay_id,
+        }
+        meeting_available = self.client.get("/api/v1/workspaces/available", params=meeting_params)
+        self.assertEqual(meeting_available.status_code, 200, meeting_available.text)
+        self.assertIn(self.meeting_workspace_id, [item["id"] for item in meeting_available.json()])
+
+        meeting_over_capacity = self.client.get(
+            "/api/v1/workspaces/available",
+            params={**meeting_params, "capacity": 21},
+        )
+        self.assertEqual(meeting_over_capacity.status_code, 422, meeting_over_capacity.text)
+
+        headers = self.auth()
+        focus_group_over_capacity = self.client.post(
+            "/api/v1/optimization/allocate",
+            headers=headers,
+            json={
+                **focus_params,
+                "group_size": 3,
+                "capacity": 1,
+            },
+        )
+        self.assertEqual(focus_group_over_capacity.status_code, 422, focus_group_over_capacity.text)
+        meeting_group_at_limit = self.client.post(
+            "/api/v1/optimization/allocate",
+            headers=headers,
+            json={
+                **meeting_params,
+                "group_size": 20,
+            },
+        )
+        self.assertEqual(meeting_group_at_limit.status_code, 200, meeting_group_at_limit.text)
+
+    def test_training_room_inventory_is_two_and_capacity_search_filters(self):
+        booking_date = str(date.today() + timedelta(days=60))
+        from sqlalchemy import select
+        from app.models import Workspace
+
+        with self.SessionLocal() as db:
+            rooms = db.scalars(select(Workspace).where(Workspace.bay_id == self.training_bay_id)).all()
+            self.assertEqual(len(rooms), 2)
+            self.assertTrue(all(room.workspace_type == "training room" and room.capacity == 20 for room in rooms))
+
+        available = self.client.get(
+            "/api/v1/workspaces/available",
+            params={
+                "booking_date": booking_date,
+                "workspace_type": "training room",
+                "capacity": 20,
+                "bay_id": self.training_bay_id,
+            },
+        )
+        self.assertEqual(available.status_code, 200, available.text)
+        self.assertEqual({item["id"] for item in available.json()}, set(self.training_workspace_ids))
+
+        over_capacity = self.client.get(
+            "/api/v1/workspaces/available",
+            params={
+                "booking_date": booking_date,
+                "workspace_type": "training room",
+                "capacity": 21,
+                "bay_id": self.training_bay_id,
+            },
+        )
+        self.assertEqual(over_capacity.status_code, 422, over_capacity.text)
+
+        headers = self.auth()
+        group_at_limit = self.client.post(
+            "/api/v1/optimization/allocate",
+            headers=headers,
+            json={
+                "booking_date": booking_date,
+                "workspace_type": "training room",
+                "bay_id": self.training_bay_id,
+                "group_size": 20,
+            },
+        )
+        self.assertEqual(group_at_limit.status_code, 200, group_at_limit.text)
+        group_over_limit = self.client.post(
+            "/api/v1/optimization/allocate",
+            headers=headers,
+            json={
+                "booking_date": booking_date,
+                "workspace_type": "training room",
+                "bay_id": self.training_bay_id,
+                "group_size": 21,
+            },
+        )
+        self.assertEqual(group_over_limit.status_code, 422, group_over_limit.text)
+
     def test_booking_routes_require_authentication(self):
         health = self.client.get("/health")
         self.assertEqual(health.headers["X-Content-Type-Options"], "nosniff")
@@ -274,6 +436,205 @@ class ApiIntegrationTests(unittest.TestCase):
             headers=self.auth("admin"),
         )
         self.assertEqual(admin_response.status_code, 200, admin_response.text)
+        validation = admin_response.json()
+        self.assertEqual(validation["history_source"], "representative_synthetic_database_history")
+        self.assertFalse(validation["production_ready"])
+        self.assertIn("synthetic", validation["data_provenance_note"].lower())
+        self.assertIn("not production-ready", validation["production_readiness_note"].lower())
+        self.assertFalse(validation["learned_model"])
+        self.assertEqual(
+            validation["recommendation_hit_rate_at_5"],
+            validation["recommendation_precision_at_5"],
+        )
+        self.assertIn(str(validation["eligible_users"]), validation["eligible_user_note"])
+        self.assertIn("hit rate", validation["recommendation_metric_note"].lower())
+
+    def test_assistant_discloses_parser_and_default_time(self):
+        response = self.client.post(
+            "/api/v1/assistant/query",
+            headers=self.auth(),
+            json={"query": "Find a desk tomorrow"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["interpretation_method"], "keyword_and_pattern_parser")
+        self.assertFalse(result["learned_model"])
+        self.assertEqual(
+            result["time_assumption"],
+            "No time was stated; the search uses the default 09:00-17:00.",
+        )
+
+        explicit_time = self.client.post(
+            "/api/v1/assistant/query",
+            headers=self.auth(),
+            json={"query": "Find a desk tomorrow at 10:00"},
+        )
+        self.assertEqual(explicit_time.status_code, 200, explicit_time.text)
+        self.assertIsNone(explicit_time.json()["time_assumption"])
+
+    def test_demand_forecast_discloses_heuristic_and_history_volume(self):
+        response = self.client.get(
+            "/api/v1/predictions/demand",
+            headers=self.auth("admin"),
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        predictions = response.json()
+        self.assertTrue(predictions)
+        self.assertTrue(all("not a trained model" in item["forecast_method"] for item in predictions))
+        self.assertTrue(all(item["history_volume"] == item["confidence"] for item in predictions))
+        self.assertTrue(all("not time-weighted" in item["utilisation_definition"] for item in predictions))
+
+    def test_utilisation_endpoint_discloses_count_based_method(self):
+        response = self.client.get("/api/v1/analytics/utilisation")
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertIn("count ratio", result["method"].lower())
+        self.assertFalse(result["real_time"])
+        self.assertFalse(result["time_weighted"])
+        self.assertFalse(result["sensor_based"])
+
+    def test_user_feedback_requires_consent_and_valid_ratings(self):
+        headers = self.auth()
+        no_consent = self.client.post(
+            "/api/v1/feedback",
+            headers=headers,
+            json={
+                "satisfaction_rating": 4,
+                "ease_rating": 4,
+                "task_completion": "yes",
+                "consent": False,
+            },
+        )
+        self.assertEqual(no_consent.status_code, 422, no_consent.text)
+
+        invalid_rating = self.client.post(
+            "/api/v1/feedback",
+            headers=headers,
+            json={
+                "satisfaction_rating": 6,
+                "ease_rating": 4,
+                "task_completion": "yes",
+                "consent": True,
+            },
+        )
+        self.assertEqual(invalid_rating.status_code, 422, invalid_rating.text)
+
+        admin_status = self.client.get(
+            "/api/v1/feedback/me",
+            headers=self.auth("admin"),
+        )
+        self.assertEqual(admin_status.status_code, 403, admin_status.text)
+
+    def test_user_feedback_is_single_submission_exportable_and_aggregated_privately(self):
+        headers = self.auth()
+        status_before = self.client.get("/api/v1/feedback/me", headers=headers)
+        self.assertEqual(status_before.status_code, 200, status_before.text)
+        self.assertFalse(status_before.json()["submitted"])
+
+        payload = {
+            "satisfaction_rating": 4,
+            "ease_rating": 5,
+            "task_completion": "yes",
+            "consent": True,
+        }
+        submitted = self.client.post("/api/v1/feedback", headers=headers, json=payload)
+        self.assertEqual(submitted.status_code, 201, submitted.text)
+        self.assertTrue(submitted.json()["submitted"])
+
+        duplicate = self.client.post("/api/v1/feedback", headers=headers, json=payload)
+        self.assertEqual(duplicate.status_code, 409, duplicate.text)
+        status_after = self.client.get("/api/v1/feedback/me", headers=headers)
+        self.assertTrue(status_after.json()["submitted"])
+
+        exported = self.client.get("/api/v1/auth/me/export", headers=headers)
+        self.assertEqual(exported.status_code, 200, exported.text)
+        self.assertEqual(exported.json()["voluntary_feedback"]["satisfaction_rating"], 4)
+
+        forbidden = self.client.get("/api/v1/admin/user-feedback", headers=headers)
+        self.assertEqual(forbidden.status_code, 403, forbidden.text)
+        summary = self.client.get(
+            "/api/v1/admin/user-feedback",
+            headers=self.auth("admin"),
+        )
+        self.assertEqual(summary.status_code, 200, summary.text)
+        result = summary.json()
+        self.assertEqual(result["response_count"], 1)
+        self.assertTrue(result["details_suppressed"])
+        self.assertIsNone(result["average_satisfaction_rating"])
+        self.assertIsNone(result["response_rate_percent"])
+        self.assertFalse(result["study_completed"])
+        self.assertNotIn("user_id", result)
+        self.assertIn("not a formal usability study", result["study_note"])
+
+    def test_user_feedback_aggregate_appears_only_after_five_responses(self):
+        from app.models import User
+
+        with self.SessionLocal() as db:
+            db.add_all([
+                User(
+                    username=f"5510{index}",
+                    name=f"Feedback Participant {index}",
+                    password_hash=type(self).hash_password("TestPass123!"),
+                    role="employee",
+                )
+                for index in range(1, 6)
+            ])
+            db.commit()
+
+        ratings = (1, 2, 3, 4, 5)
+        completions = ("yes", "yes", "partially", "no", "not_applicable")
+        for index, (rating, completion) in enumerate(zip(ratings, completions), start=1):
+            employee_id = f"5510{index}"
+            response = self.client.post(
+                "/api/v1/feedback",
+                headers=self.auth(employee_id),
+                json={
+                    "satisfaction_rating": rating,
+                    "ease_rating": 6 - rating,
+                    "task_completion": completion,
+                    "consent": True,
+                },
+            )
+            self.assertEqual(response.status_code, 201, response.text)
+
+        summary = self.client.get(
+            "/api/v1/admin/user-feedback",
+            headers=self.auth("admin"),
+        )
+        self.assertEqual(summary.status_code, 200, summary.text)
+        result = summary.json()
+        self.assertFalse(result["details_suppressed"])
+        self.assertEqual(result["response_count"], 5)
+        self.assertGreaterEqual(result["eligible_employee_count"], 5)
+        self.assertEqual(
+            result["response_rate_percent"],
+            round(5 / result["eligible_employee_count"] * 100, 1),
+        )
+        self.assertEqual(result["average_satisfaction_rating"], 3)
+        self.assertEqual(result["average_ease_rating"], 3)
+        self.assertEqual(result["task_completion_distribution_percent"]["yes"], 40)
+        self.assertNotIn("user_id", result)
+
+    def test_account_deletion_removes_linked_user_feedback(self):
+        submitted = self.client.post(
+            "/api/v1/feedback",
+            headers=self.auth(),
+            json={
+                "satisfaction_rating": 5,
+                "ease_rating": 5,
+                "task_completion": "yes",
+                "consent": True,
+            },
+        )
+        self.assertEqual(submitted.status_code, 201, submitted.text)
+
+        deleted = self.client.delete("/api/v1/auth/me", headers=self.auth())
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        with self.SessionLocal() as db:
+            from app.models import UserFeedback
+            from sqlalchemy import select
+
+            self.assertIsNone(db.scalar(select(UserFeedback).where(UserFeedback.user_id == self.employee_id)))
 
     def test_auth_refresh_rotates_cookie_and_logout_revokes_session(self):
         headers = self.auth()
@@ -380,6 +741,53 @@ class ApiIntegrationTests(unittest.TestCase):
             200,
         )
 
+    def test_self_service_password_change_requires_current_password_and_revokes_other_sessions(self):
+        first_session = self.auth()
+        current_session = self.auth()
+
+        rejected = self.client.post(
+            "/api/v1/auth/password/change",
+            headers=current_session,
+            json={
+                "current_password": "WrongPass123!",
+                "new_password": "ChangedPass123!",
+            },
+        )
+        self.assertEqual(rejected.status_code, 403, rejected.text)
+
+        changed = self.client.post(
+            "/api/v1/auth/password/change",
+            headers=current_session,
+            json={
+                "current_password": "TestPass123!",
+                "new_password": "ChangedPass123!",
+            },
+        )
+        self.assertEqual(changed.status_code, 200, changed.text)
+        self.assertEqual(self.client.get("/api/v1/auth/me", headers=current_session).status_code, 200)
+        self.assertEqual(self.client.get("/api/v1/auth/me", headers=first_session).status_code, 401)
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/auth/login",
+                json={"employee_id": "12345", "password": "TestPass123!"},
+            ).status_code,
+            401,
+        )
+        new_login = self.client.post(
+            "/api/v1/auth/login",
+            json={"employee_id": "12345", "password": "ChangedPass123!"},
+        )
+        self.assertEqual(new_login.status_code, 200, new_login.text)
+        restored = self.client.post(
+            "/api/v1/auth/password/change",
+            headers={"Authorization": f"Bearer {new_login.json()['access_token']}"},
+            json={
+                "current_password": "ChangedPass123!",
+                "new_password": "TestPass123!",
+            },
+        )
+        self.assertEqual(restored.status_code, 200, restored.text)
+
     def test_personal_data_export_and_account_deletion_anonymize_bookings(self):
         headers = self.auth()
         payload = self.booking_payload()
@@ -401,6 +809,10 @@ class ApiIntegrationTests(unittest.TestCase):
             },
         )
         self.assertEqual(preference.status_code, 200, preference.text)
+        saved_preference = self.client.get("/api/v1/preferences", headers=headers)
+        self.assertEqual(saved_preference.status_code, 200, saved_preference.text)
+        self.assertEqual(saved_preference.json()["preferred_location"], "Integration Office")
+        self.assertEqual(saved_preference.json()["preferred_facilities"], "monitor")
         from app.models import AdminAuditLog
         booking_id = created.json()[0]["id"]
         with self.SessionLocal() as db:
@@ -443,8 +855,9 @@ class ApiIntegrationTests(unittest.TestCase):
         from sqlalchemy import select
 
         with self.SessionLocal() as db:
-            deleted_user = db.scalar(select(User).where(User.name == "Deleted user"))
+            deleted_user = db.get(User, self.employee_id)
             self.assertIsNotNone(deleted_user)
+            self.assertEqual(deleted_user.name, "Deleted user")
             self.assertIsNone(deleted_user.email)
             self.assertIsNone(deleted_user.password_hash)
             self.assertIsNone(deleted_user.department)
@@ -484,7 +897,7 @@ class ApiIntegrationTests(unittest.TestCase):
             self.assertEqual(anonymized_booking_audit.details, {"anonymized": True})
 
     def test_retention_policy_and_cleanup_prune_only_expired_categories(self):
-        from app.models import AdminAuditLog, AuthSession, LoginHistory, RateLimitBucket
+        from app.models import AdminAuditLog, AuthSession, LoginHistory, RateLimitBucket, UserFeedback
         from sqlalchemy import select
 
         admin_headers = self.auth("admin")
@@ -536,10 +949,27 @@ class ApiIntegrationTests(unittest.TestCase):
             window_started_at=datetime.utcnow(),
             request_count=1,
         )
+        old_feedback = UserFeedback(
+            user_id=self.employee_id,
+            satisfaction_rating=2,
+            ease_rating=2,
+            task_completion="no",
+            consent_version="feedback-2026-12-01",
+            submitted_at=datetime.utcnow() - timedelta(days=366),
+        )
+        recent_feedback = UserFeedback(
+            user_id=self.other_employee_id,
+            satisfaction_rating=4,
+            ease_rating=4,
+            task_completion="yes",
+            consent_version="feedback-2026-12-01",
+            submitted_at=datetime.utcnow(),
+        )
         with self.SessionLocal() as db:
             db.add_all([
                 expired_session, recent_session, old_login, recent_login,
                 old_audit, recent_audit, old_bucket, recent_bucket,
+                old_feedback, recent_feedback,
             ])
             db.commit()
 
@@ -555,6 +985,12 @@ class ApiIntegrationTests(unittest.TestCase):
             ],
             365,
         )
+        self.assertEqual(
+            {item["category"]: item["retention_days"] for item in policy.json()["policies"]}[
+                "Voluntary user feedback"
+            ],
+            365,
+        )
         cleanup = self.client.post(
             "/api/v1/admin/privacy/retention/run",
             headers=admin_headers,
@@ -564,12 +1000,14 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(cleanup.json()["removed"]["rate_limit_buckets"], 1)
         self.assertEqual(cleanup.json()["removed"]["login_history"], 1)
         self.assertEqual(cleanup.json()["removed"]["admin_audit_logs"], 1)
+        self.assertEqual(cleanup.json()["removed"]["user_feedback"], 1)
 
         with self.SessionLocal() as db:
             self.assertIsNotNone(db.get(AuthSession, "recent-retention-session"))
             self.assertIsNotNone(db.get(RateLimitBucket, "recent-rate-limit-key"))
             self.assertIsNotNone(db.scalar(select(LoginHistory).where(LoginHistory.created_at > old)))
             self.assertIsNotNone(db.scalar(select(AdminAuditLog).where(AdminAuditLog.action == "test.recent")))
+            self.assertIsNotNone(db.get(UserFeedback, recent_feedback.id))
 
     def test_retention_cleanup_runs_when_app_starts(self):
         from app.models import LoginHistory
@@ -906,7 +1344,7 @@ class MigrationTests(unittest.TestCase):
                 revision = connection.execute(
                     "SELECT version_num FROM alembic_version"
                 ).fetchone()[0]
-                self.assertEqual(revision, "20261122_0003")
+                self.assertEqual(revision, "20261201_0006")
                 self.assertIn(
                     "auth_sessions",
                     {
@@ -991,7 +1429,7 @@ class MigrationTests(unittest.TestCase):
                 revision = connection.execute(
                     "SELECT version_num FROM alembic_version"
                 ).fetchone()[0]
-                self.assertEqual(revision, "20261122_0003")
+                self.assertEqual(revision, "20261201_0006")
             finally:
                 connection.close()
 

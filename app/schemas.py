@@ -1,8 +1,8 @@
 from datetime import date, datetime, time
-
 import re
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def validate_password_strength(password: str) -> str:
@@ -57,6 +57,13 @@ class PasswordResetRequest(BaseModel):
     password: str | None = Field(default=None, min_length=8, max_length=256)
 
     _validate_password = field_validator("password")(validate_password_strength)
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=8, max_length=256)
+
+    _validate_password = field_validator("new_password")(validate_password_strength)
 
 
 class AdminEmployeeCreate(BaseModel):
@@ -121,6 +128,8 @@ class BookingCreate(BaseModel):
     booking_date: date
     start_time: time
     end_time: time
+    lunch: bool = False
+    snacks: bool = False
 
 
 class BookingBatchCreate(BaseModel):
@@ -128,6 +137,8 @@ class BookingBatchCreate(BaseModel):
     booking_date: date
     start_time: time
     end_time: time
+    lunch: bool = False
+    snacks: bool = False
 
 
 class BookingOut(ORMModel):
@@ -137,6 +148,8 @@ class BookingOut(ORMModel):
     booking_date: date
     start_time: time
     end_time: time
+    lunch: bool
+    snacks: bool
     status: str
     created_at: datetime
 
@@ -157,6 +170,13 @@ class PreferenceOut(ORMModel):
     quiet_preference: bool
 
 
+class UserFeedbackCreate(BaseModel):
+    satisfaction_rating: int = Field(ge=1, le=5)
+    ease_rating: int = Field(ge=1, le=5)
+    task_completion: Literal["yes", "partially", "no", "not_applicable"]
+    consent: Literal[True]
+
+
 class WorkspaceSearch(BaseModel):
     booking_date: date
     start_time: time = time(9, 0)
@@ -167,6 +187,14 @@ class WorkspaceSearch(BaseModel):
     workspace_type: str | None = None
     capacity: int = Field(default=1, ge=1)
     required_facilities: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_room_capacity(self) -> Self:
+        workspace_type = (self.workspace_type or "").strip().lower()
+        max_capacity = 2 if workspace_type == "focus room" else 20 if workspace_type in {"meeting room", "training room"} else None
+        if max_capacity is not None and self.capacity > max_capacity:
+            raise ValueError(f"{workspace_type.title()} capacity cannot exceed {max_capacity} people.")
+        return self
 
 
 class RecommendationRequest(WorkspaceSearch):
@@ -180,3 +208,11 @@ class AssistantRequest(BaseModel):
 class OptimizationRequest(WorkspaceSearch):
     group_size: int = Field(default=1, ge=1, le=500)
     limit: int = Field(default=10, ge=1, le=50)
+
+    @model_validator(mode="after")
+    def validate_room_group_size(self) -> Self:
+        workspace_type = (self.workspace_type or "").strip().lower()
+        max_capacity = 2 if workspace_type == "focus room" else 20 if workspace_type in {"meeting room", "training room"} else None
+        if max_capacity is not None and self.group_size > max_capacity:
+            raise ValueError(f"{workspace_type.title()} capacity cannot exceed {max_capacity} people.")
+        return self

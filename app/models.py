@@ -46,6 +46,7 @@ class LoginEvent(str, Enum):
     LOGOUT = "logout"
     FAILED_LOGIN = "failed_login"
     PASSWORD_RESET = "password_reset"
+    PASSWORD_CHANGE = "password_change"
 
 
 def enum_column(enum_class: type[Enum], name: str) -> SqlEnum:
@@ -169,6 +170,8 @@ class Booking(Base):
     booking_date: Mapped[date] = mapped_column(Date, index=True)
     start_time: Mapped[time] = mapped_column(Time)
     end_time: Mapped[time] = mapped_column(Time)
+    lunch: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    snacks: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     status: Mapped[BookingStatus] = mapped_column(
         enum_column(BookingStatus, "flexdesk_booking_status"),
         default=BookingStatus.CONFIRMED,
@@ -188,3 +191,14 @@ class Preference(Base):
     preferred_facilities: Mapped[str | None] = mapped_column(String(255))
     quiet_preference: Mapped[bool] = mapped_column(Boolean, default=False)
     user: Mapped[User] = relationship(back_populates="preferences")
+
+
+class UserFeedback(Base):
+    __tablename__ = "user_feedback"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), unique=True, index=True)
+    satisfaction_rating: Mapped[int] = mapped_column(Integer)
+    ease_rating: Mapped[int] = mapped_column(Integer)
+    task_completion: Mapped[str] = mapped_column(String(16))
+    consent_version: Mapped[str] = mapped_column(String(32))
+    submitted_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)

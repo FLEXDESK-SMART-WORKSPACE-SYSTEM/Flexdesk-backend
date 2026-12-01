@@ -13,17 +13,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from authlib.integrations.starlette_client import OAuth
 from fastapi.responses import JSONResponse, RedirectResponse
 from itsdangerous import BadData, URLSafeTimedSerializer
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 from starlette.middleware.sessions import SessionMiddleware
 
 from .db import Base, SessionLocal, engine, ensure_schema, get_db
 from .location_catalog import LOCATION_NAMES, OFFICES
-from .models import AdminAuditLog, AuthSession, Bay, Booking, Floor, Location, LoginHistory, Preference, RateLimitBucket, User, UserRole, Workspace, WorkspaceStatus
-from .schemas import AdminEmployeeCreate, AdminEmployeeUpdate, AdminPasswordReset, AdminWorkspaceUpdate, AssistantRequest, BookingBatchCreate, BookingCreate, BookingOut, EmployeeRegistrationRequest, FloorOut, LocationOut, LoginRequest, LoginResponse, OptimizationRequest, PasswordCreateRequest, PasswordResetRequest, PreferenceIn, PreferenceOut, RecommendationRequest, UserOut, WorkspaceOut, WorkspaceSearch
+from .models import AdminAuditLog, AuthSession, Bay, Booking, Floor, Location, LoginHistory, Preference, RateLimitBucket, User, UserFeedback, UserRole, Workspace, WorkspaceStatus
+from .schemas import AdminEmployeeCreate, AdminEmployeeUpdate, AdminPasswordReset, AdminWorkspaceUpdate, AssistantRequest, BookingBatchCreate, BookingCreate, BookingOut, EmployeeRegistrationRequest, FloorOut, LocationOut, LoginRequest, LoginResponse, OptimizationRequest, PasswordCreateRequest, PasswordResetRequest, PreferenceIn, PreferenceOut, RecommendationRequest, UserFeedbackCreate, UserOut, WorkspaceOut, WorkspaceSearch
+from .schemas import PasswordChangeRequest
 from .security import hash_password, verify_password
-from .services import FACILITY_ATTRIBUTES, available_workspaces, parse_assistant_query, score_workspace, workspace_recommendation
+from .services import FACILITY_ATTRIBUTES, assistant_query_has_time, available_workspaces, parse_assistant_query, score_workspace, workspace_recommendation
 
 logger = logging.getLogger(__name__)
 RETENTION_DAYS = {
@@ -31,6 +32,7 @@ RETENTION_DAYS = {
     "rate_limit_buckets": 1,
     "login_history": 365,
     "admin_audit_logs": 730,
+    "user_feedback": 365,
 }
 
 
@@ -58,6 +60,11 @@ def purge_retained_data(db: Session, now: datetime | None = None) -> dict[str, i
         "admin_audit_logs": db.execute(
             delete(AdminAuditLog).where(
                 AdminAuditLog.created_at < now - timedelta(days=RETENTION_DAYS["admin_audit_logs"])
+            )
+        ).rowcount or 0,
+        "user_feedback": db.execute(
+            delete(UserFeedback).where(
+                UserFeedback.submitted_at < now - timedelta(days=RETENTION_DAYS["user_feedback"])
             )
         ).rowcount or 0,
     }
@@ -142,8 +149,8 @@ ACCESS_TOKEN_SECONDS = 15 * 60
 REFRESH_TOKEN_DAYS = 7
 MAX_SESSION_DAYS = 30
 RATE_LIMIT_WINDOW = timedelta(minutes=15)
-RATE_LIMITS = {"login": 10, "register": 5, "password_create": 5, "password_reset": 5}
-IP_RATE_LIMITS = {"login": 60, "register": 20, "password_create": 20, "password_reset": 20}
+RATE_LIMITS = {"login": 10, "register": 5, "password_create": 5, "password_reset": 5, "password_change": 5}
+IP_RATE_LIMITS = {"login": 60, "register": 20, "password_create": 20, "password_reset": 20, "password_change": 20}
 FOCUS_ROOM_MAX_BOOKING = timedelta(hours=4)
 REFRESH_COOKIE = "flexdesk_refresh"
 
@@ -485,8 +492,8 @@ def admin_bookings(
         "date": booking.booking_date,
         "from": booking.start_time,
         "to": booking.end_time,
-        "lunch": None,
-        "snacks": None,
+        "lunch": booking.lunch,
+        "snacks": booking.snacks,
         "status": booking.status,
     } for booking, user, workspace, bay, flr, loc in rows]
 
@@ -647,6 +654,17 @@ def admin_retention_status(
                 )
             ) or 0,
             "policy": "Purge after 2 years",
+        },
+        {
+            "category": "Voluntary user feedback",
+            "retention_days": RETENTION_DAYS["user_feedback"],
+            "eligible_records": db.scalar(
+                select(func.count()).select_from(UserFeedback).where(
+                    UserFeedback.submitted_at
+                    < now - timedelta(days=RETENTION_DAYS["user_feedback"])
+                )
+            ) or 0,
+            "policy": "Responses are linked to an employee account only to prevent duplicate submissions, shown to administrators only as aggregate summaries, included in personal exports, deleted when the account is deleted, and purged after 1 year.",
         },
         {
             "category": "Booking history",
@@ -895,6 +913,52 @@ def reset_password(
     }
 
 
+@app.post("/api/v1/auth/password/change")
+def change_password(
+    payload: PasswordChangeRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_rate_limit(request, db, "password_change", user.username)
+    if not verify_password(payload.current_password, user.password_hash):
+        db.add(LoginHistory(user_id=user.id, event="failed_login"))
+        db.commit()
+        raise HTTPException(status_code=403, detail="Current password is incorrect.")
+    if payload.current_password == payload.new_password:
+        raise HTTPException(status_code=400, detail="Choose a new password different from your current password.")
+
+    token = authorization.removeprefix("Bearer ").strip() if authorization else ""
+    try:
+        claims = URLSafeTimedSerializer(token_secret, salt="flexdesk-access").loads(
+            token,
+            max_age=ACCESS_TOKEN_SECONDS,
+        )
+        current_session_id = str(claims["sid"])
+    except (BadData, KeyError, TypeError, ValueError) as error:
+        raise HTTPException(status_code=401, detail="Your session is invalid. Please sign in again.") from error
+
+    current_session = db.get(AuthSession, current_session_id)
+    if not current_session or current_session.user_id != user.id or current_session.revoked_at:
+        raise HTTPException(status_code=401, detail="Your session is invalid. Please sign in again.")
+
+    user.password_hash = hash_password(payload.new_password)
+    other_sessions = db.scalars(
+        select(AuthSession).where(
+            AuthSession.user_id == user.id,
+            AuthSession.id != current_session_id,
+            AuthSession.revoked_at.is_(None),
+        )
+    ).all()
+    now = datetime.utcnow()
+    for session in other_sessions:
+        session.revoked_at = now
+    db.add(LoginHistory(user_id=user.id, event="password_change"))
+    db.commit()
+    return {"message": "Password changed. Other active sessions have been signed out."}
+
+
 @app.post("/api/v1/auth/logout")
 def logout(
     response: Response,
@@ -998,6 +1062,9 @@ def export_personal_data(
         .where(AdminAuditLog.actor_id == user.id)
         .order_by(AdminAuditLog.created_at.desc())
     ).all()
+    feedback = db.scalar(
+        select(UserFeedback).where(UserFeedback.user_id == user.id)
+    )
     return {
         "exported_at": datetime.utcnow(),
         "profile": {
@@ -1014,6 +1081,13 @@ def export_personal_data(
             "preferred_facilities": preference.preferred_facilities,
             "quiet_preference": preference.quiet_preference,
         } if preference else None,
+        "voluntary_feedback": {
+            "satisfaction_rating": feedback.satisfaction_rating,
+            "ease_rating": feedback.ease_rating,
+            "task_completion": feedback.task_completion,
+            "consent_version": feedback.consent_version,
+            "submitted_at": feedback.submitted_at,
+        } if feedback else None,
         "bookings": [{
             "id": booking.id,
             "workspace": booking.workspace.name,
@@ -1022,6 +1096,8 @@ def export_personal_data(
             "start_time": booking.start_time,
             "end_time": booking.end_time,
             "status": booking.status,
+            "lunch": booking.lunch,
+            "snacks": booking.snacks,
             "created_at": booking.created_at,
         } for booking in bookings],
         "login_history": [{
@@ -1055,6 +1131,7 @@ def delete_personal_data(
     booking_count = len(booking_ids)
     db.execute(delete(AuthSession).where(AuthSession.user_id == user.id))
     db.execute(delete(Preference).where(Preference.user_id == user.id))
+    db.execute(delete(UserFeedback).where(UserFeedback.user_id == user.id))
     db.execute(
         update(LoginHistory)
         .where(LoginHistory.user_id == user.id)
@@ -1325,6 +1402,13 @@ def available(
     required_facilities: list[str] = Query(default=[]),
     db: Session = Depends(get_db),
 ):
+    normalized_type = (workspace_type or "").strip().lower()
+    max_capacity = 2 if normalized_type == "focus room" else 20 if normalized_type in {"meeting room", "training room"} else None
+    if max_capacity is not None and capacity > max_capacity:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{normalized_type.title()} capacity cannot exceed {max_capacity} people.",
+        )
     criteria = WorkspaceSearch(booking_date=booking_date, start_time=start_time, end_time=end_time, location_id=location_id, floor_id=floor_id, bay_id=bay_id, workspace_type=workspace_type, capacity=capacity, required_facilities=required_facilities)
     return available_workspaces(db, criteria)
 
@@ -1369,6 +1453,8 @@ def create_booking_batch(payload: BookingBatchCreate, user: User = Depends(curre
                 booking_date=payload.booking_date,
                 start_time=payload.start_time,
                 end_time=payload.end_time,
+                lunch=payload.lunch,
+                snacks=payload.snacks,
             )
             for workspace_id in workspace_ids
         ]
@@ -1460,6 +1546,106 @@ def update_preferences(payload: PreferenceIn, user: User = Depends(current_user)
     db.commit()
     db.refresh(preference)
     return preference
+
+
+@app.get("/api/v1/feedback/me")
+def my_feedback_status(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    if user.role != UserRole.EMPLOYEE:
+        raise HTTPException(status_code=403, detail="Employee access is required for the feedback survey.")
+    feedback = db.scalar(select(UserFeedback).where(UserFeedback.user_id == user.id))
+    return {
+        "submitted": feedback is not None,
+        "submitted_at": feedback.submitted_at if feedback else None,
+    }
+
+
+@app.post("/api/v1/feedback", status_code=201)
+def submit_user_feedback(
+    payload: UserFeedbackCreate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    if user.role != UserRole.EMPLOYEE:
+        raise HTTPException(status_code=403, detail="Employee access is required for the feedback survey.")
+    if db.scalar(select(UserFeedback.id).where(UserFeedback.user_id == user.id)):
+        raise HTTPException(status_code=409, detail="You have already submitted feedback.")
+
+    feedback = UserFeedback(
+        user_id=user.id,
+        satisfaction_rating=payload.satisfaction_rating,
+        ease_rating=payload.ease_rating,
+        task_completion=payload.task_completion,
+        consent_version="feedback-2026-12-01",
+    )
+    db.add(feedback)
+    try:
+        db.commit()
+        db.refresh(feedback)
+    except IntegrityError as error:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="You have already submitted feedback.") from error
+    return {
+        "submitted": True,
+        "submitted_at": feedback.submitted_at,
+        "message": "Thank you. Your voluntary feedback has been recorded.",
+    }
+
+
+@app.get("/api/v1/admin/user-feedback")
+def admin_user_feedback_summary(
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    response_count = db.scalar(select(func.count(UserFeedback.id))) or 0
+    eligible_employees = db.scalar(
+        select(func.count(User.id)).where(
+            User.role == UserRole.EMPLOYEE,
+            User.username.not_like("deleted_%"),
+            or_(User.password_hash.is_not(None), User.entra_subject.is_not(None)),
+        )
+    ) or 0
+    details_suppressed = response_count < 5
+
+    average_satisfaction = None
+    average_ease = None
+    task_completion_distribution = None
+    if not details_suppressed:
+        average_satisfaction = db.scalar(select(func.avg(UserFeedback.satisfaction_rating)))
+        average_ease = db.scalar(select(func.avg(UserFeedback.ease_rating)))
+        completion_counts = db.execute(
+            select(UserFeedback.task_completion, func.count(UserFeedback.id))
+            .group_by(UserFeedback.task_completion)
+        ).all()
+        task_completion_distribution = {
+            outcome: round(count / response_count * 100, 1)
+            for outcome, count in completion_counts
+        }
+
+    return {
+        "status": "collecting_responses" if details_suppressed else "aggregate_available",
+        "survey_title": "FLEXDESK voluntary user feedback",
+        "response_count": response_count,
+        "eligible_employee_count": eligible_employees if not details_suppressed else None,
+        "response_rate_percent": (
+            round(response_count / eligible_employees * 100, 1)
+            if not details_suppressed and eligible_employees
+            else None
+        ),
+        "minimum_responses_for_summary": 5,
+        "details_suppressed": details_suppressed,
+        "average_satisfaction_rating": round(float(average_satisfaction), 2) if average_satisfaction is not None else None,
+        "average_ease_rating": round(float(average_ease), 2) if average_ease is not None else None,
+        "task_completion_distribution_percent": task_completion_distribution,
+        "study_completed": False,
+        "study_note": (
+            "This summary contains voluntary survey responses only. It is not a formal usability study, "
+            "and no conclusion about FLEXDESK user satisfaction is justified until real participants respond."
+        ),
+        "privacy_note": (
+            "No individual responses are shown. Rating details and participation rates are withheld until "
+            "at least five responses have been collected."
+        ),
+    }
 
 
 @app.post("/api/v1/recommendations")
@@ -1623,12 +1809,15 @@ def demand_prediction(
             "trend_percent": trend_percent,
             "utilisation_percent": utilization,
             "demand_level": demand_level,
+            "history_volume": confidence,
             "confidence": confidence,
             "horizon_days": horizon_days,
             "daily_forecast": daily_forecast,
             "peak_day": max(daily_forecast, key=lambda item: item["predicted_bookings"])["weekday"] if daily_forecast else None,
             "forecast_from": str(today + timedelta(days=1)),
             "forecast_to": str(today + timedelta(days=horizon_days)),
+            "forecast_method": "Heuristic weekday-average baseline with a capped recent-booking trend; not a trained model.",
+            "utilisation_definition": "Recent confirmed booking records divided by catalog workspaces and 7 days; not time-weighted or live occupancy.",
         })
 
     predictions.sort(key=lambda item: (-item["predicted_demand"], item["workspace_type"]))
@@ -1742,7 +1931,10 @@ def demand_validation(_: User = Depends(require_admin), db: Session = Depends(ge
         "status": status,
         "history_source": "representative_synthetic_database_history",
         "production_ready": False,
-        "model_type": "weekday-average demand baseline + historical workspace affinity",
+        "data_provenance_note": "Representative synthetic booking history; these records do not represent live building occupancy or operational usage.",
+        "production_readiness_note": "Not production-ready. Evaluation on real, governed historical booking and recommendation outcome data is required.",
+        "model_type": "rule-based weekday-average demand baseline + historical workspace affinity",
+        "learned_model": False,
         "evaluation_window_days": 120,
         "total_confirmed_bookings": total_confirmed,
         "distinct_booking_dates": distinct_dates,
@@ -1755,11 +1947,16 @@ def demand_validation(_: User = Depends(require_admin), db: Session = Depends(ge
         "mae": mae,
         "rmse": rmse,
         "recommendation_precision_at_5": precision_at_5,
+        "recommendation_hit_rate_at_5": precision_at_5,
         "eligible_users": eligible_users,
+        "recommendation_metric_note": "Leave-one-booking-out hit rate: the held-out workspace appears among the top five for this user. It is not a learned-model accuracy score.",
+        "eligible_user_note": (
+            f"Based on {eligible_users} eligible users; this small synthetic sample is descriptive only and does not establish real-world accuracy."
+        ),
         "methodology": {
             "demand": "28-day weekday-average baseline with 7-day rolling holdouts",
-            "recommendation": "Leave-most-recent-booking-out; repeated workspace is relevant",
-            "data_source": "Confirmed PostgreSQL bookings only; cancelled bookings excluded",
+            "recommendation": "Leave-most-recent-booking-out hit rate at five; repeated workspace is relevant",
+            "data_source": "Confirmed bookings in the representative synthetic validation database; cancelled bookings excluded",
         },
     }
 
@@ -1839,6 +2036,8 @@ def optimize_workspace(payload: OptimizationRequest, user: User = Depends(curren
         },
         "allocation_count": len(feasible[:payload.limit]),
         "allocations": feasible[:payload.limit],
+        "ranking_method": "hard constraints followed by a rule-based capacity and recent-booking score",
+        "learned_model": False,
         "message": f"Found {len(feasible)} suitable room option{'s' if len(feasible) != 1 else ''}. Confirm a room to complete the booking.",
     }
 
@@ -1846,6 +2045,9 @@ def optimize_workspace(payload: OptimizationRequest, user: User = Depends(curren
 @app.post("/api/v1/assistant/query")
 def assistant(payload: AssistantRequest, user: User = Depends(current_user), db: Session = Depends(get_db)):
     criteria = parse_assistant_query(db, payload.query)
+    time_assumption = None
+    if not assistant_query_has_time(payload.query):
+        time_assumption = "No time was stated; the search uses the default 09:00-17:00."
     preference = db.scalar(select(Preference).where(Preference.user_id == user.id))
     options = available_workspaces(db, criteria)
 
@@ -1885,6 +2087,9 @@ def assistant(payload: AssistantRequest, user: User = Depends(current_user), db:
             "criteria": criteria.model_dump(mode="json"),
             "recommendations": ranked,
             "optimization": optimization,
+            "interpretation_method": "keyword_and_pattern_parser",
+            "learned_model": False,
+            "time_assumption": time_assumption,
         }
 
     ranked = []
@@ -1910,6 +2115,9 @@ def assistant(payload: AssistantRequest, user: User = Depends(current_user), db:
         "answer": answer,
         "criteria": criteria.model_dump(mode="json"),
         "recommendations": ranked,
+        "interpretation_method": "keyword_and_pattern_parser",
+        "learned_model": False,
+        "time_assumption": time_assumption,
     }
 
 
@@ -1917,4 +2125,13 @@ def assistant(payload: AssistantRequest, user: User = Depends(current_user), db:
 def utilisation(db: Session = Depends(get_db)):
     total = db.scalar(select(func.count(Workspace.id))) or 0
     booked = db.scalar(select(func.count(func.distinct(Booking.workspace_id))).where(Booking.status == "confirmed")) or 0
-    return {"workspace_count": total, "booked_workspace_count": booked, "utilisation_percent": round(booked / total * 100, 2) if total else 0, "booking_count": db.scalar(select(func.count(Booking.id)).where(Booking.status == "confirmed")) or 0}
+    return {
+        "workspace_count": total,
+        "booked_workspace_count": booked,
+        "utilisation_percent": round(booked / total * 100, 2) if total else 0,
+        "booking_count": db.scalar(select(func.count(Booking.id)).where(Booking.status == "confirmed")) or 0,
+        "method": "Count ratio of distinct workspaces with confirmed bookings to total catalog workspaces.",
+        "real_time": False,
+        "time_weighted": False,
+        "sensor_based": False,
+    }

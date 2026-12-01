@@ -12,11 +12,37 @@ ensure_schema()
 
 def add_workspace_set(bay: Bay, prefix: str) -> None:
     workspace_type = (
-        "focus room" if "focus" in bay.name.lower()
+        "training room" if "training" in bay.name.lower()
+        else "focus room" if "focus" in bay.name.lower()
         else "meeting room" if "meet" in bay.name.lower() or "board room" in bay.name.lower()
         else "desk"
     )
-    if any(workspace.workspace_type == workspace_type for workspace in bay.workspaces):
+    if workspace_type == "training room":
+        existing_rooms = [
+            workspace for workspace in bay.workspaces
+            if workspace.workspace_type == workspace_type
+        ]
+        for workspace in existing_rooms:
+            workspace.capacity = 20
+        for index in range(len(existing_rooms), 2):
+            bay.workspaces.append(Workspace(
+                name=f"{prefix}-Training-Room-{index + 1:02d}",
+                workspace_type=workspace_type,
+                capacity=20,
+                has_monitor=True,
+                has_power=True,
+                has_window=True,
+            ))
+        return
+    existing_workspace = next(
+        (workspace for workspace in bay.workspaces if workspace.workspace_type == workspace_type),
+        None,
+    )
+    if existing_workspace:
+        if workspace_type == "focus room":
+            existing_workspace.capacity = 2
+        elif workspace_type == "meeting room":
+            existing_workspace.capacity = 20
         return
     if workspace_type == "desk":
         bay.workspaces.extend([
@@ -26,7 +52,7 @@ def add_workspace_set(bay: Bay, prefix: str) -> None:
             Workspace(name=f"{prefix}-04", workspace_type="desk", capacity=1, has_power=True),
         ])
     else:
-        capacity = 2 if workspace_type == "focus room" else 8
+        capacity = 2 if workspace_type == "focus room" else 20
         bay.workspaces.append(Workspace(
             name=f"{prefix}-{workspace_type.title()}",
             workspace_type=workspace_type,
@@ -95,7 +121,7 @@ def seed_locations(db: Session) -> None:
                     normalized_name = bay_name.lower()
                     bay_type = (
                         "quiet" if "focus" in normalized_name
-                        else "meeting" if "meet" in normalized_name or "board room" in normalized_name
+                        else "meeting" if "meet" in normalized_name or "board room" in normalized_name or "training" in normalized_name
                         else "open"
                     )
                     bay = Bay(name=bay_name, bay_type=bay_type, floor=floor)
