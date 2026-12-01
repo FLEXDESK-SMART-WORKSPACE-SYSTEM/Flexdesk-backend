@@ -21,12 +21,13 @@ from starlette.middleware.sessions import SessionMiddleware
 from .db import Base, SessionLocal, engine, ensure_schema, get_db
 from .location_catalog import LOCATION_NAMES, OFFICES
 from .models import AdminAuditLog, AuthSession, Bay, Booking, Floor, Location, LoginHistory, Preference, RateLimitBucket, User, UserFeedback, UserRole, Workspace, WorkspaceStatus
-from .schemas import AdminEmployeeCreate, AdminEmployeeUpdate, AdminPasswordReset, AdminWorkspaceUpdate, AssistantRequest, BookingBatchCreate, BookingCreate, BookingOut, EmployeeRegistrationRequest, FloorOut, LocationOut, LoginRequest, LoginResponse, OptimizationRequest, PasswordCreateRequest, PasswordResetRequest, PreferenceIn, PreferenceOut, RecommendationRequest, UserFeedbackCreate, UserOut, WorkspaceOut, WorkspaceSearch
+from .schemas import AdminEmployeeCreate, AdminEmployeeUpdate, AdminWorkspaceUpdate, AssistantRequest, BookingBatchCreate, BookingCreate, BookingOut, EmployeeRegistrationRequest, FloorOut, LocationOut, LoginRequest, LoginResponse, OptimizationRequest, PasswordCreateRequest, PasswordResetRequest, PreferenceIn, PreferenceOut, RecommendationRequest, UserFeedbackCreate, UserOut, WorkspaceOut, WorkspaceSearch
 from .schemas import PasswordChangeRequest
 from .security import hash_password, verify_password
 from .services import FACILITY_ATTRIBUTES, assistant_query_has_time, available_workspaces, parse_assistant_query, score_workspace, workspace_recommendation
 
 logger = logging.getLogger(__name__)
+DEFAULT_EMPLOYEE_PASSWORD = "Desk123#"
 RETENTION_DAYS = {
     "auth_sessions": 30,
     "rate_limit_buckets": 1,
@@ -432,7 +433,7 @@ def admin_employees(
     query = select(User)
     if employee_id:
         query = query.where(User.username == employee_id)
-    users = paginated_scalars(db, query.order_by(User.username), response, limit, offset)
+    users = paginated_scalars(db, query.order_by(func.lower(User.name), User.username), response, limit, offset)
     return [{
         "employee_id": user.username,
         "name": user.name,
@@ -796,7 +797,6 @@ def admin_update_employee(
 @app.post("/api/v1/admin/employees/{employee_id}/password")
 def admin_reset_employee_password(
     employee_id: str,
-    payload: AdminPasswordReset,
     actor: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
@@ -805,7 +805,7 @@ def admin_reset_employee_password(
     )
     if not employee:
         raise HTTPException(status_code=404, detail="Employee not found.")
-    employee.password_hash = hash_password(payload.password)
+    employee.password_hash = hash_password(DEFAULT_EMPLOYEE_PASSWORD)
     db.execute(
         select(AuthSession)
         .where(AuthSession.user_id == employee.id, AuthSession.revoked_at.is_(None))
@@ -825,7 +825,10 @@ def admin_reset_employee_password(
         {"sessions_revoked": True},
     )
     db.commit()
-    return {"message": "Password reset. The employee must sign in again."}
+    return {
+        "message": "Password reset. The employee must sign in again and should change the temporary password immediately.",
+        "temporary_password": DEFAULT_EMPLOYEE_PASSWORD,
+    }
 
 
 @app.patch("/api/v1/admin/workspaces/{workspace_id}")
@@ -2045,6 +2048,11 @@ def optimize_workspace(payload: OptimizationRequest, user: User = Depends(curren
 @app.post("/api/v1/assistant/query")
 def assistant(payload: AssistantRequest, user: User = Depends(current_user), db: Session = Depends(get_db)):
     criteria = parse_assistant_query(db, payload.query)
+    if criteria.end_time <= criteria.start_time:
+        raise HTTPException(
+            status_code=400,
+            detail="End time must be later than start time. Overnight reservations are not supported; choose a same-day time range.",
+        )
     time_assumption = None
     if not assistant_query_has_time(payload.query):
         time_assumption = "No time was stated; the search uses the default 09:00-17:00."

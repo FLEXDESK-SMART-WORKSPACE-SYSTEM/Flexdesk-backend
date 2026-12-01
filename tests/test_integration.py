@@ -472,6 +472,14 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(explicit_time.status_code, 200, explicit_time.text)
         self.assertIsNone(explicit_time.json()["time_assumption"])
 
+        overnight = self.client.post(
+            "/api/v1/assistant/query",
+            headers=self.auth(),
+            json={"query": "Meeting room for 20 people time 23:30 to 3:00"},
+        )
+        self.assertEqual(overnight.status_code, 400, overnight.text)
+        self.assertIn("Overnight reservations are not supported", overnight.json()["detail"])
+
     def test_demand_forecast_discloses_heuristic_and_history_volume(self):
         response = self.client.get(
             "/api/v1/predictions/demand",
@@ -1055,6 +1063,14 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(len(page.json()), 1)
         self.assertGreaterEqual(int(page.headers["X-Total-Count"]), 3)
 
+        employees = self.client.get(
+            "/api/v1/admin/employees?limit=200&offset=0",
+            headers=admin_headers,
+        )
+        self.assertEqual(employees.status_code, 200, employees.text)
+        names = [item["name"].casefold() for item in employees.json()]
+        self.assertEqual(names, sorted(names))
+
         employee = self.client.post(
             "/api/v1/admin/employees",
             headers=admin_headers,
@@ -1084,21 +1100,29 @@ class ApiIntegrationTests(unittest.TestCase):
         reset = self.client.post(
             "/api/v1/admin/employees/54321/password",
             headers=admin_headers,
-            json={"password": "NewTemp123!"},
         )
         self.assertEqual(reset.status_code, 200, reset.text)
+        self.assertEqual(reset.json()["temporary_password"], "Desk123#")
         self.assertEqual(
             self.client.post(
                 "/api/v1/auth/login",
-                json={"employee_id": "54321", "password": "NewTemp123!"},
+                json={"employee_id": "54321", "password": "Desk123#"},
             ).status_code,
             200,
         )
-        employee_token = self.token_for("54321", "NewTemp123!")
+        employee_token = self.token_for("54321", "Desk123#")
+        password_change = self.client.post(
+            "/api/v1/auth/password/change",
+            headers={"Authorization": f"Bearer {employee_token}"},
+            json={
+                "current_password": "Desk123#",
+                "new_password": "EmployeeChanged123!",
+            },
+        )
+        self.assertEqual(password_change.status_code, 200, password_change.text)
         revoked = self.client.post(
             "/api/v1/admin/employees/54321/password",
             headers=admin_headers,
-            json={"password": "LastTemp123!"},
         )
         self.assertEqual(revoked.status_code, 200, revoked.text)
         revoked_access = self.client.get(

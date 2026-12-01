@@ -80,12 +80,6 @@ class AdminEmployeeUpdate(BaseModel):
     role: str | None = Field(default=None, pattern=r"^(employee|admin)$")
 
 
-class AdminPasswordReset(BaseModel):
-    password: str = Field(min_length=8, max_length=256)
-
-    _validate_password = field_validator("password")(validate_password_strength)
-
-
 class AdminWorkspaceUpdate(BaseModel):
     status: str = Field(pattern=r"^(available|maintenance|unavailable)$")
 
