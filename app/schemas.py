@@ -135,6 +135,15 @@ class BookingBatchCreate(BaseModel):
     snacks: bool = False
 
 
+class BookingMultiDayCreate(BaseModel):
+    workspace_ids: list[int] = Field(min_length=1, max_length=50)
+    booking_dates: list[date] = Field(min_length=2, max_length=10)
+    start_time: time
+    end_time: time
+    lunch: bool = False
+    snacks: bool = False
+
+
 class BookingOut(ORMModel):
     id: int
     user_id: int

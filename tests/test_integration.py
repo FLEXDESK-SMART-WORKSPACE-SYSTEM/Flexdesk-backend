@@ -198,6 +198,17 @@ class ApiIntegrationTests(unittest.TestCase):
             "end_time": end,
         }
 
+    def future_weekdays(self, count, start_offset=60):
+        current = date.today() + timedelta(days=start_offset)
+        while current.weekday() >= 5:
+            current += timedelta(days=1)
+        dates = []
+        while len(dates) < count:
+            if current.weekday() < 5:
+                dates.append(str(current))
+            current += timedelta(days=1)
+        return dates
+
     def test_booking_round_trip_updates_live_availability_and_cancellation(self):
         headers = self.auth()
         payload = {**self.booking_payload(), "lunch": True, "snacks": False}
@@ -224,6 +235,98 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(cancelled.json()["status"], "cancelled")
         available_after_cancel = self.client.get("/api/v1/workspaces/available", params=query)
         self.assertIn(self.workspace_ids[0], [item["id"] for item in available_after_cancel.json()])
+
+    def test_multi_day_open_area_booking_allows_ten_workdays(self):
+        headers = self.auth()
+        booking_dates = self.future_weekdays(10)
+        created = self.client.post(
+            "/api/v1/bookings/multi-day",
+            headers=headers,
+            json={
+                "workspace_ids": [self.workspace_ids[0]],
+                "booking_dates": booking_dates,
+                "start_time": "09:00:00",
+                "end_time": "17:00:00",
+            },
+        )
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertEqual(
+            [booking["booking_date"] for booking in created.json()],
+            booking_dates,
+        )
+        over_limit = self.client.post(
+            "/api/v1/bookings/multi-day",
+            headers=headers,
+            json={
+                "workspace_ids": [self.workspace_ids[0]],
+                "booking_dates": self.future_weekdays(11, start_offset=90),
+                "start_time": "09:00:00",
+                "end_time": "17:00:00",
+            },
+        )
+        self.assertEqual(over_limit.status_code, 422, over_limit.text)
+
+    def test_multi_day_meeting_room_allows_five_workdays_but_not_six(self):
+        headers = self.auth()
+        five_dates = self.future_weekdays(5)
+        allowed = self.client.post(
+            "/api/v1/bookings/multi-day",
+            headers=headers,
+            json={
+                "workspace_ids": [self.meeting_workspace_id],
+                "booking_dates": five_dates,
+                "start_time": "09:00:00",
+                "end_time": "10:00:00",
+            },
+        )
+        self.assertEqual(allowed.status_code, 200, allowed.text)
+        self.assertEqual(len(allowed.json()), 5)
+
+        six_dates = self.future_weekdays(6, start_offset=90)
+        rejected = self.client.post(
+            "/api/v1/bookings/multi-day",
+            headers=headers,
+            json={
+                "workspace_ids": [self.meeting_workspace_id],
+                "booking_dates": six_dates,
+                "start_time": "09:00:00",
+                "end_time": "10:00:00",
+            },
+        )
+        self.assertEqual(rejected.status_code, 400, rejected.text)
+        self.assertIn("up to 5 working days", rejected.json()["detail"])
+
+    def test_multi_day_booking_is_atomic_when_one_day_is_unavailable(self):
+        headers = self.auth()
+        booking_dates = self.future_weekdays(3)
+        occupied = self.client.post(
+            "/api/v1/bookings",
+            headers=headers,
+            json={
+                "workspace_id": self.workspace_ids[0],
+                "booking_date": booking_dates[1],
+                "start_time": "09:00:00",
+                "end_time": "10:00:00",
+            },
+        )
+        self.assertEqual(occupied.status_code, 201, occupied.text)
+
+        rejected = self.client.post(
+            "/api/v1/bookings/multi-day",
+            headers=headers,
+            json={
+                "workspace_ids": [self.workspace_ids[0]],
+                "booking_dates": booking_dates,
+                "start_time": "09:00:00",
+                "end_time": "10:00:00",
+            },
+        )
+        self.assertEqual(rejected.status_code, 409, rejected.text)
+        listed = self.client.get("/api/v1/bookings", headers=headers)
+        self.assertEqual(
+            [booking["booking_date"] for booking in listed.json()],
+            [booking_dates[1]],
+        )
 
     def test_single_booking_persists_addons(self):
         headers = self.auth()

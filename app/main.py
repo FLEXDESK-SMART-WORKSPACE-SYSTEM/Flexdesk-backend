@@ -21,7 +21,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from .db import Base, SessionLocal, engine, ensure_schema, get_db
 from .location_catalog import LOCATION_NAMES, OFFICES
 from .models import AdminAuditLog, AuthSession, Bay, Booking, Floor, Location, LoginHistory, Preference, RateLimitBucket, User, UserFeedback, UserRole, Workspace, WorkspaceStatus
-from .schemas import AdminEmployeeCreate, AdminEmployeeUpdate, AdminWorkspaceUpdate, AssistantRequest, BookingBatchCreate, BookingCreate, BookingOut, EmployeeRegistrationRequest, FloorOut, LocationOut, LoginRequest, LoginResponse, OptimizationRequest, PasswordCreateRequest, PasswordResetRequest, PreferenceIn, PreferenceOut, RecommendationRequest, UserFeedbackCreate, UserOut, WorkspaceOut, WorkspaceSearch
+from .schemas import AdminEmployeeCreate, AdminEmployeeUpdate, AdminWorkspaceUpdate, AssistantRequest, BookingBatchCreate, BookingCreate, BookingMultiDayCreate, BookingOut, EmployeeRegistrationRequest, FloorOut, LocationOut, LoginRequest, LoginResponse, OptimizationRequest, PasswordCreateRequest, PasswordResetRequest, PreferenceIn, PreferenceOut, RecommendationRequest, UserFeedbackCreate, UserOut, WorkspaceOut, WorkspaceSearch
 from .schemas import PasswordChangeRequest
 from .security import hash_password, verify_password
 from .services import FACILITY_ATTRIBUTES, assistant_query_has_time, available_workspaces, parse_assistant_query, score_workspace, workspace_recommendation
@@ -1469,6 +1469,103 @@ def create_booking_batch(payload: BookingBatchCreate, user: User = Depends(curre
     except IntegrityError:
         db.rollback()
         raise HTTPException(409, "One or more workspaces became unavailable")
+
+
+@app.post("/api/v1/bookings/multi-day", response_model=list[BookingOut])
+def create_multi_day_booking(
+    payload: BookingMultiDayCreate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    if payload.end_time <= payload.start_time:
+        raise HTTPException(400, "end_time must be later than start_time")
+    if len(set(payload.workspace_ids)) != len(payload.workspace_ids):
+        raise HTTPException(400, "Duplicate workspace IDs are not allowed")
+    if len(set(payload.booking_dates)) != len(payload.booking_dates):
+        raise HTTPException(400, "Duplicate booking dates are not allowed")
+    if payload.booking_dates != sorted(payload.booking_dates):
+        raise HTTPException(400, "Booking dates must be in chronological order")
+    if any(booking_date.weekday() >= 5 for booking_date in payload.booking_dates):
+        raise HTTPException(400, "Multi-day bookings can only include weekdays")
+
+    workspace_ids = sorted(payload.workspace_ids)
+    workspaces = db.scalars(
+        select(Workspace)
+        .where(Workspace.id.in_(workspace_ids))
+        .order_by(Workspace.id)
+        .with_for_update()
+    ).all()
+    if len(workspaces) != len(workspace_ids):
+        raise HTTPException(404, "One or more workspaces do not exist")
+
+    workspace_types = {
+        getattr(workspace.workspace_type, "value", workspace.workspace_type)
+        for workspace in workspaces
+    }
+    if workspace_types.issubset({"desk", "hot desk"}) and all(
+        getattr(workspace.bay.bay_type, "value", workspace.bay.bay_type) == "open"
+        for workspace in workspaces
+    ):
+        max_working_days = 10
+    elif workspace_types == {"meeting room"}:
+        max_working_days = 5
+    else:
+        raise HTTPException(
+            400,
+            "Multi-day bookings are available only for open-area desks and meeting rooms.",
+        )
+    if len(payload.booking_dates) > max_working_days:
+        raise HTTPException(
+            400,
+            f"This workspace type allows up to {max_working_days} working days per booking.",
+        )
+
+    for booking_date in payload.booking_dates:
+        criteria = WorkspaceSearch(
+            booking_date=booking_date,
+            start_time=payload.start_time,
+            end_time=payload.end_time,
+        )
+        available_ids = {
+            workspace.id for workspace in available_workspaces(db, criteria)
+        }
+        unavailable = [
+            workspace_id
+            for workspace_id in workspace_ids
+            if workspace_id not in available_ids
+        ]
+        if unavailable:
+            raise HTTPException(
+                409,
+                {
+                    "code": "workspace_unavailable",
+                    "booking_date": str(booking_date),
+                    "workspace_ids": unavailable,
+                },
+            )
+
+    bookings = [
+        Booking(
+            user_id=user.id,
+            workspace_id=workspace_id,
+            booking_date=booking_date,
+            start_time=payload.start_time,
+            end_time=payload.end_time,
+            lunch=payload.lunch,
+            snacks=payload.snacks,
+        )
+        for booking_date in payload.booking_dates
+        for workspace_id in workspace_ids
+    ]
+    try:
+        db.add_all(bookings)
+        db.commit()
+        for booking in bookings:
+            db.refresh(booking)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "One or more workspaces became unavailable")
+    return bookings
 
 
 @app.post("/api/v1/bookings", response_model=BookingOut, status_code=201)

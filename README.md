@@ -119,6 +119,8 @@ Room searches let employees select the number of people: focus rooms support up 
 
 Map bookings persist lunch and snacks as booking add-ons. Employees can save workspace preferences from **My Bookings**; these preferences feed the recommendation scoring service. The training-room shortcut provides an inline retry when hierarchy data is unavailable or has not loaded yet.
 
+Open-area desks can be booked for up to 10 working days, and meeting rooms for up to 5 working days. The employee selects a date range and FLEXDESK creates a separate booking for the same workspace and time on each weekday, skipping weekends and configured frontend holidays. The authenticated `POST /api/v1/bookings/multi-day` endpoint accepts the workspace IDs, ordered weekday dates, and shared time/add-on values; it checks availability for every date and saves the full request atomically.
+
 The floor-map drawing is illustrative, not an architectural or fire-safety plan, and its visual arrangement may not correspond one-to-one with the workspace catalog. Booking creation always targets a backend workspace ID. Admin demand validation uses representative synthetic booking history, explicitly returns `production_ready: false`, and must not be interpreted as production evidence. Forecast values and the validation-window record counts are exploratory prototype outputs, not live occupancy.
 
 ## Intelligence and analytics limitations
